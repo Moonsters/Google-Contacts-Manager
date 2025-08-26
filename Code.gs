@@ -1,21 +1,30 @@
 /*************************************************
- * 聯絡人管理完整程式碼 - 最終版本
+ * 聯絡人管理完整程式碼
  * - 支援 Google 聯絡人匯出 CSV 的所有主要欄位
  * - 匯入聯絡人到 Google Sheet
  * - 根據 Sheet 內容更新/新增 Google 聯絡人
  * - 自動建立不存在的群組
- * - 修復因無效資料類型導致的更新失敗問題
  * - 強化電話、地址和群組的處理邏輯
- * - 新增對郵遞區號的格式檢查
  * - 新增「刪除不在試算表中的聯絡人」函式 (高風險操作)
- * - 支援日文/拼音、自訂欄位及照片URL欄位
+ * - 新增「尋找重複聯絡人」功能 (分色標記)
+ * - 尋找重複聯絡人功能可選擇比對模式 (姓名/郵箱/電話)
+ * - 尋找重複聯絡人後自動排序
  *************************************************/
 
 // 此函式會在試算表開啟時自動運行，新增自訂選單
 function onOpen() {
   var ui = SpreadsheetApp.getUi();
   ui.createMenu("聯絡人管理")
-    .addItem("匯入聯絡人到 Sheet", "importContactsToSheet")
+    .addSubMenu(ui.createMenu("匯入資料")
+      .addItem("從 Google 聯絡人匯入", "importContactsToSheet")
+      .addItem("從本機檔案匯入 (CSV/Excel)", "importFromLocalFile") // 此功能需額外程式碼，目前僅為選單項目
+    )
+    .addSeparator()
+    .addSubMenu(ui.createMenu("尋找重複聯絡人")
+      .addItem("根據姓名", "findDuplicatesByName")
+      .addItem("根據郵箱", "findDuplicatesByEmail")
+      .addItem("根據電話", "findDuplicatesByPhone")
+    )
     .addSeparator()
     .addItem("更新現有聯絡人", "updateContactsFromSheet")
     .addItem("新增新聯絡人", "addNewContactsFromSheet")
@@ -28,8 +37,6 @@ function onOpen() {
 
 /**
  * 建立 Google 聯絡人群組名稱與其資源名稱的對應表。
- *
- * @returns {Object} 群組名稱與資源名稱的對應表。
  */
 function getGroupMap() {
   try {
@@ -219,7 +226,7 @@ function importContactsToSheet() {
     if (person.userDefined) {
         person.userDefined.forEach((field, index) => {
             var labelHeader = "Custom Field " + (index + 1) + " - Label";
-            var valueHeader = "Custom Field " + (index + 1) + " - Value";
+            var valueHeader = "Custom Field " + (index + 1) - " - Value";
             if (headerMap[labelHeader] !== undefined) row[headerMap[labelHeader]] = field.key || "";
             if (headerMap[valueHeader] !== undefined) row[headerMap[valueHeader]] = field.value || "";
         });
@@ -689,6 +696,231 @@ function deleteContactsNotInSheet() {
   ui.alert(message);
 }
 
+/**
+ * 通用的尋找重複聯絡人函式，根據傳入的鍵值進行比對並排序。
+ * @param {string} mode - 比對模式，可以是 'name', 'email', 或 'phone'。
+ */
+function findDuplicatesByMode(mode) {
+  var ui = SpreadsheetApp.getUi();
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("聯絡人");
+  if (!sheet) {
+    ui.alert("錯誤：找不到名為「聯絡人」的試算表。");
+    return;
+  }
+
+  var dataRange = sheet.getDataRange();
+  var values = dataRange.getValues();
+  var headers = values[0];
+  
+  // 清除舊有的顏色標記
+  dataRange.setBackground(null);
+
+  // 建立欄位索引映射
+  var headerMap = {};
+  headers.forEach((header, index) => headerMap[header.trim()] = index);
+
+  // 檢查必要的欄位是否存在
+  var requiredHeaders = {
+    'name': ["First Name", "Last Name"],
+    'email': ["E-mail 1 - Value"],
+    'phone': ["Phone 1 - Value"]
+  };
+  var missingHeaders = requiredHeaders[mode].filter(h => headerMap[h] === undefined);
+  if (missingHeaders.length > 0) {
+    ui.alert("錯誤：試算表中缺少以下必要欄位：\n" + missingHeaders.join(", ") + "\n\n請先執行「從 Google 聯絡人匯入」以確保欄位齊全。");
+    return;
+  }
+  
+  var lookupTable = {};
+  var duplicateGroups = {};
+
+  for (var i = 1; i < values.length; i++) {
+    var row = values[i];
+    var keys = [];
+
+    if (mode === 'name') {
+      var firstName = row[headerMap["First Name"]] ? row[headerMap["First Name"]].toString().trim().toLowerCase() : "";
+      var lastName = row[headerMap["Last Name"]] ? row[headerMap["Last Name"]].toString().trim().toLowerCase() : "";
+      if (firstName || lastName) {
+        keys.push(firstName + "_" + lastName);
+      }
+    } else if (mode === 'email') {
+      for (var j = 1; ; j++) {
+        var emailHeader = "E-mail " + j + " - Value";
+        if (headerMap[emailHeader] === undefined) break;
+        var email = row[headerMap[emailHeader]];
+        if (email) keys.push(email.toString().trim().toLowerCase());
+      }
+    } else if (mode === 'phone') {
+      for (var j = 1; ; j++) {
+        var phoneHeader = "Phone " + j + " - Value";
+        if (headerMap[phoneHeader] === undefined) break;
+        var phone = row[headerMap[phoneHeader]];
+        if (phone) keys.push(phone.toString().trim().toLowerCase());
+      }
+    }
+
+    if (keys.length === 0) continue;
+
+    var matchedGroupKey = null;
+
+    for (var k = 0; k < keys.length; k++) {
+      if (lookupTable[keys[k]]) {
+        matchedGroupKey = lookupTable[keys[k]];
+        break;
+      }
+    }
+    
+    if (matchedGroupKey) {
+        if (!duplicateGroups[matchedGroupKey]) {
+             duplicateGroups[matchedGroupKey] = { rows: [] };
+        }
+        duplicateGroups[matchedGroupKey].rows.push(i);
+        for (var k = 0; k < keys.length; k++) {
+            lookupTable[keys[k]] = matchedGroupKey;
+        }
+    } else {
+      var newGroupKey = `group_${i}`;
+      duplicateGroups[newGroupKey] = { rows: [i] };
+      for (var k = 0; k < keys.length; k++) {
+        lookupTable[keys[k]] = newGroupKey;
+      }
+    }
+  }
+
+  var finalDuplicateGroups = {};
+  for (var key in duplicateGroups) {
+    var rows = Array.from(new Set(duplicateGroups[key].rows));
+    if (rows.length > 1) {
+        var sortedRowsKey = rows.sort((a,b) => a - b).join(',');
+        finalDuplicateGroups[sortedRowsKey] = rows;
+    }
+  }
+
+  var duplicateCount = Object.keys(finalDuplicateGroups).length;
+  if (duplicateCount === 0) {
+    ui.alert("尋找完成！沒有找到任何重複的聯絡人。");
+    return;
+  }
+
+  // 1. 收集所有重複行和非重複行的資料
+  var duplicateRowIndices = new Set();
+  for (var key in finalDuplicateGroups) {
+    finalDuplicateGroups[key].forEach(index => duplicateRowIndices.add(index));
+  }
+  
+  var allDuplicateRowsData = [];
+  var nonDuplicateRowsData = [];
+  var rowGroupInfo = {};
+  
+  for (var i = 1; i < values.length; i++) {
+    if (duplicateRowIndices.has(i)) {
+      allDuplicateRowsData.push(values[i]);
+      // 紀錄該行所屬的群組鍵值，以便重新標色
+      var matchedKey = null;
+      var rowKeys = [];
+      if (mode === 'name') {
+          var firstName = values[i][headerMap["First Name"]] ? values[i][headerMap["First Name"]].toString().trim().toLowerCase() : "";
+          var lastName = values[i][headerMap["Last Name"]] ? values[i][headerMap["Last Name"]].toString().trim().toLowerCase() : "";
+          if (firstName || lastName) rowKeys.push(firstName + "_" + lastName);
+      } else if (mode === 'email') {
+          for (var j = 1; ; j++) {
+              var emailHeader = "E-mail " + j + " - Value";
+              if (headerMap[emailHeader] === undefined) break;
+              var email = values[i][headerMap[emailHeader]];
+              if (email) rowKeys.push(email.toString().trim().toLowerCase());
+          }
+      } else if (mode === 'phone') {
+          for (var j = 1; ; j++) {
+              var phoneHeader = "Phone " + j + " - Value";
+              if (headerMap[phoneHeader] === undefined) break;
+              var phone = values[i][headerMap[phoneHeader]];
+              if (phone) rowKeys.push(phone.toString().trim().toLowerCase());
+          }
+      }
+      for (var k = 0; k < rowKeys.length; k++) {
+          if (lookupTable[rowKeys[k]]) {
+              matchedKey = lookupTable[rowKeys[k]];
+              break;
+          }
+      }
+      rowGroupInfo[i] = matchedKey;
+    } else {
+      nonDuplicateRowsData.push(values[i]);
+    }
+  }
+
+  // 2. 根據模式對重複行資料進行排序
+  allDuplicateRowsData.sort((rowA, rowB) => {
+    if (mode === 'name') {
+      var nameA = (rowA[headerMap["Last Name"]] || "") + (rowA[headerMap["First Name"]] || "");
+      var nameB = (rowB[headerMap["Last Name"]] || "") + (rowB[headerMap["First Name"]] || "");
+      return nameA.localeCompare(nameB, 'zh-TW', {sensitivity: 'base'});
+    } else if (mode === 'email') {
+      var emailA = rowA[headerMap["E-mail 1 - Value"]] || "";
+      var emailB = rowB[headerMap["E-mail 1 - Value"]] || "";
+      return emailA.localeCompare(emailB);
+    } else if (mode === 'phone') {
+      var phoneA = rowA[headerMap["Phone 1 - Value"]] || "";
+      var phoneB = rowB[headerMap["Phone 1 - Value"]] || "";
+      return phoneA.localeCompare(phoneB);
+    }
+  });
+
+  // 3. 合併排序後的重複行資料與非重複行資料
+  var allSortedData = allDuplicateRowsData.concat(nonDuplicateRowsData);
+
+  // 4. 清除並寫回整個工作表
+  sheet.clear();
+  sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  if (allSortedData.length > 0) {
+    sheet.getRange(2, 1, allSortedData.length, headers.length).setValues(allSortedData);
+  }
+
+  // 5. 重新標記顏色
+  var colors = ["#ff9999", "#99ff99", "#9999ff", "#ffff99", "#99ffff", "#ff99ff", "#c2e0ff", "#fff2cc"];
+  var colorMap = {};
+  var colorIndex = 0;
+  var totalRowsMarked = 0;
+  
+  for (var i = 0; i < allDuplicateRowsData.length; i++) {
+    var originalRowData = allDuplicateRowsData[i];
+    
+    // Find the original row index from the `values` array
+    var originalRowIndex = -1;
+    for (var j = 1; j < values.length; j++) {
+        // A simple string join can identify rows
+        if (values[j].join('|') === originalRowData.join('|')) {
+            originalRowIndex = j;
+            break;
+        }
+    }
+    
+    if (originalRowIndex === -1) continue;
+    
+    var groupKey = rowGroupInfo[originalRowIndex];
+    if (!colorMap[groupKey]) {
+      colorMap[groupKey] = colors[colorIndex % colors.length];
+      colorIndex++;
+    }
+    sheet.getRange(i + 2, 1, 1, headers.length).setBackground(colorMap[groupKey]);
+    totalRowsMarked++;
+  }
+
+  ui.alert("尋找完成！已找到 " + duplicateCount + " 組重複聯絡人，總計 " + totalRowsMarked + " 個重複條目，並已排序與分色標記。");
+}
+
+function findDuplicatesByName() {
+  findDuplicatesByMode('name');
+}
+
+function findDuplicatesByEmail() {
+  findDuplicatesByMode('email');
+}
+
+function findDuplicatesByPhone() {
+  findDuplicatesByMode('phone');
+}
 
 /**
  * 輔助函式：讀取所有欄位並建立欄位名稱到索引的映射表
